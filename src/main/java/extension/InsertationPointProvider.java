@@ -26,35 +26,39 @@ public class InsertationPointProvider implements IScannerInsertionPointProvider 
     BurpRequest burpRequest = BurpRequest.from(request, helpers);
 
     GqlRequestParser gqlRequestParser = new GqlRequestParser();
-    GqlRequest gqlRequest = gqlRequestParser.parse(burpRequest.getBodyAsString());
+    java.util.List<GqlRequest> requests = gqlRequestParser.parseBatch(burpRequest.getBodyAsString());
 
     List<IScannerInsertionPoint> insertionPoints = new ArrayList<>();
-    List<IScannerInsertionPoint> queryPoints = parseInjectionPointsFromQuery(burpRequest, gqlRequest);
-    List<IScannerInsertionPoint> varPoints = parseInjectionPointsFromVariables(burpRequest, gqlRequest);
-    insertionPoints.addAll(queryPoints);
-    insertionPoints.addAll(varPoints);
+    int idx = 0;
+    for (GqlRequest gqlRequest : requests) {
+      List<IScannerInsertionPoint> queryPoints = parseInjectionPointsFromQuery(burpRequest, gqlRequest, idx, requests.size());
+      List<IScannerInsertionPoint> varPoints = parseInjectionPointsFromVariables(burpRequest, gqlRequest, idx, requests.size());
+      insertionPoints.addAll(queryPoints);
+      insertionPoints.addAll(varPoints);
+      idx++;
+    }
     return insertionPoints;
   }
 
-  private List<IScannerInsertionPoint> parseInjectionPointsFromQuery(BurpRequest burpRequest, GqlRequest gqlRequest) {
+  private List<IScannerInsertionPoint> parseInjectionPointsFromQuery(BurpRequest burpRequest, GqlRequest gqlRequest, int batchIndex, int batchSize) {
     GqlQueryParser gqlQueryParser = new GqlQueryParser();
     List<GqlQueryInjectionPoint> injectionPoints = gqlQueryParser.extractInsertationPoints(gqlRequest.getQuery());
 
     List<IScannerInsertionPoint> insertionPoints = new ArrayList<>();
     for (GqlQueryInjectionPoint injectionPoint : injectionPoints) {
-      InsertationPointQuery iPoint = new InsertationPointQuery(helpers, burpRequest, gqlRequest, injectionPoint);
+      InsertationPointQuery iPoint = new InsertationPointQuery(helpers, burpRequest, gqlRequest, injectionPoint, batchIndex, batchSize);
       insertionPoints.add(iPoint);
     }
     return insertionPoints;
   }
 
-  private List<IScannerInsertionPoint> parseInjectionPointsFromVariables(BurpRequest burpRequest, GqlRequest gqlRequest) {
+  private List<IScannerInsertionPoint> parseInjectionPointsFromVariables(BurpRequest burpRequest, GqlRequest gqlRequest, int batchIndex, int batchSize) {
     GqlVariableParser gqlVariableParser = new GqlVariableParser();
     List<GqlVariableInjectionPoint> injectionPoints = gqlVariableParser.extractInsertationPoints(gqlRequest.getVariables());
 
     List<IScannerInsertionPoint> insertionPoints = new ArrayList<>();
     for (GqlVariableInjectionPoint injectionPoint : injectionPoints) {
-      InsertationPointVariable iPoint = new InsertationPointVariable(helpers, burpRequest, gqlRequest, injectionPoint);
+      InsertationPointVariable iPoint = new InsertationPointVariable(helpers, burpRequest, gqlRequest, injectionPoint, batchIndex, batchSize);
       insertionPoints.add(iPoint);
     }
     return insertionPoints;
