@@ -16,129 +16,212 @@ import extension.gql.GqlVariableParser;
 import extension.utils.ArrayUtils;
 import extension.utils.Logger;
 import java.awt.Component;
+import java.util.ArrayList;
 import java.util.List;
 import javax.swing.JTabbedPane;
 
+/**
+ * Enhanced GraphQL tab that now supports batched GraphQL requests (an array of request objects).
+ *
+ * For every element inside the batch we create its own sub-tab ("Req 1", "Req 2", …) containing the
+ * familiar "Query", "Variables", and "Injection Points" inner tabs.  Users can edit the first two,
+ * and we merge any changes back into the correct slot inside the JSON array when the modified
+ * message is requested by Burp.
+ */
 public class MessageEditorTab implements IMessageEditorTab {
 
-  private static Logger logger = BurpExtender.getLogger();
+  private static final Logger logger = BurpExtender.getLogger();
+
+  private final IBurpExtenderCallbacks callbacks;
   private final IExtensionHelpers helpers;
+  private final boolean editable;
+
+  private final JTabbedPane batchPanel; // outer panel: one tab per request inside the batch
+
   private BurpRequest burpRequest;
-  private boolean editable;
+  private String originalBody;
 
-  private final JTabbedPane tabPanel;
-  private ITextEditor txtVariables;
-  private ITextEditor txtQuery;
-  private ITextEditor txtInjectionPoints;
-  private GqlRequest gqlRequest;
+  // Lists that line up with the order of requests in the batch
+  private final List<ITextEditor> txtQueries = new ArrayList<>();
+  private final List<ITextEditor> txtVariables = new ArrayList<>();
+  private final List<ITextEditor> txtInjectionPoints = new ArrayList<>();
+  private List<GqlRequest> gqlRequests = new ArrayList<>();
 
-  public MessageEditorTab(IMessageEditorController controller, boolean editable, IBurpExtenderCallbacks callbacks)  {
+  public MessageEditorTab(IMessageEditorController controller, boolean editable, IBurpExtenderCallbacks callbacks) {
     this.editable = editable;
+    this.callbacks = callbacks;
     this.helpers = callbacks.getHelpers();
 
-    this.tabPanel = new JTabbedPane();
-
-    this.txtQuery = callbacks.createTextEditor();
-    this.txtQuery.setEditable(editable);
-    this.tabPanel.addTab("Query", txtQuery.getComponent());
-
-    this.txtVariables = callbacks.createTextEditor();
-    this.txtVariables.setEditable(editable);
-    this.tabPanel.addTab("Variables", txtVariables.getComponent());
-
-    this.txtInjectionPoints = callbacks.createTextEditor();
-    this.txtInjectionPoints.setEditable(false);
-    this.tabPanel.addTab("Injection Points", txtInjectionPoints.getComponent());
+    this.batchPanel = new JTabbedPane();
   }
 
-  public String getTabCaption()
-  {
+  @Override
+  public String getTabCaption() {
     return "GraphQL";
   }
 
-  public Component getUiComponent()
-  {
-    return tabPanel;
+  @Override
+  public Component getUiComponent() {
+    return batchPanel;
   }
 
-  public boolean isEnabled(byte[] content, boolean isRequest)
-  {
-    if(isRequest){
+  @Override
+  public boolean isEnabled(byte[] content, boolean isRequest) {
+    if (isRequest) {
       String contentAsString = helpers.bytesToString(content);
       return contentAsString.contains("\"query\"");
     }
     return false;
   }
 
-  public void setMessage(byte[] content, boolean isRequest)
-  {
+  @Override
+  public void setMessage(byte[] content, boolean isRequest) {
+    // Reset state
+    clearAllEditors();
+    batchPanel.removeAll();
+
     burpRequest = BurpRequest.from(content, helpers);
+    originalBody = burpRequest.getBodyAsString();
 
-    try{
+    try {
       GqlRequestParser gqlRequestParser = new GqlRequestParser();
-      gqlRequest = gqlRequestParser.parse(burpRequest.getBodyAsString());
+      gqlRequests = gqlRequestParser.parseBatch(originalBody);
 
-      if(gqlRequest.getQuery() != null){
-        txtQuery.setText(helpers.stringToBytes(gqlRequest.getQuery()));
-        txtQuery.setEditable(editable);
-      }else {
-        clearTextField(txtQuery, editable);
+      if (gqlRequests.isEmpty()) {
+        logger.log("No GraphQL requests found in body – nothing to display.");
+        return;
       }
 
-      if(gqlRequest.getVariables() != null){
-        txtVariables.setText(helpers.stringToBytes(gqlRequest.getVariables()));
-        txtVariables.setEditable(editable);
-      }else {
-        clearTextField(txtVariables, editable);
+      int idx = 0;
+      for (GqlRequest gqlRequest : gqlRequests) {
+        createElementTab(idx, gqlRequest);
+        idx++;
       }
 
-      String injectionPoints = getInjectionPointsAsString(gqlRequest);
-      txtInjectionPoints.setText(helpers.stringToBytes(injectionPoints));
-
-    }catch (Exception e){
-      clearTextField(txtQuery);
-      clearTextField(txtVariables);
-      clearTextField(txtInjectionPoints);
+    } catch (Exception e) {
+      logger.log("Failed to parse GraphQL request(s): " + e.getMessage());
+      clearAllEditors();
       throw e;
     }
   }
 
+  private void createElementTab(int index, GqlRequest gqlRequest) {
+    JTabbedPane elementPanel = new JTabbedPane();
+
+    // Query editor
+    ITextEditor txtQuery = callbacks.createTextEditor();
+    txtQuery.setEditable(editable);
+    if (gqlRequest.getQuery() != null) {
+      txtQuery.setText(helpers.stringToBytes(gqlRequest.getQuery()));
+    }
+    elementPanel.addTab("<html><font color='blue'>Query</font></html>", txtQuery.getComponent());
+
+    // Variables editor
+    ITextEditor txtVars = callbacks.createTextEditor();
+    txtVars.setEditable(editable);
+    if (gqlRequest.getVariables() != null) {
+      txtVars.setText(helpers.stringToBytes(gqlRequest.getVariables()));
+    }
+    elementPanel.addTab("<html><font color='green'>Variables</font></html>", txtVars.getComponent());
+
+    // Injection points (read-only)
+    ITextEditor txtIp = callbacks.createTextEditor();
+    txtIp.setEditable(false);
+    String ips = getInjectionPointsAsString(gqlRequest);
+    txtIp.setText(helpers.stringToBytes(ips));
+    elementPanel.addTab("<html><font color='orange'>Injection Points</font></html>", txtIp.getComponent());
+
+    batchPanel.addTab("<html><font color='purple'>Req " + (index + 1) + "</font></html>", elementPanel);
+
+    // Keep references so we can later check for modifications
+    txtQueries.add(txtQuery);
+    txtVariables.add(txtVars);
+    txtInjectionPoints.add(txtIp);
+  }
+
   private String getInjectionPointsAsString(GqlRequest gqlRequest) {
-      List<GqlQueryInjectionPoint> queryInjectionPoints = new GqlQueryParser()
-          .extractInsertationPoints(gqlRequest.getQuery());
+    List<GqlQueryInjectionPoint> queryInjectionPoints = new GqlQueryParser()
+        .extractInsertationPoints(gqlRequest.getQuery());
 
-      List<GqlVariableInjectionPoint> varInjectionPoints = new GqlVariableParser()
-          .extractInsertationPoints(gqlRequest.getVariables());
+    List<GqlVariableInjectionPoint> varInjectionPoints = new GqlVariableParser()
+        .extractInsertationPoints(gqlRequest.getVariables());
 
-      StringBuilder builder = new StringBuilder();
-      for (GqlQueryInjectionPoint injectionPoint : queryInjectionPoints) {
-        builder.append("[query]");
-        builder.append(injectionPoint.getName());
-        builder.append(":");
-        builder.append(injectionPoint.getValue());
-        builder.append(" (");
-        builder.append("Line:");
-        builder.append(injectionPoint.getLine());
-        builder.append(";");
-        builder.append("Column:");
-        builder.append(injectionPoint.getColumn());
-        builder.append(")");
-        builder.append("\n");
-      }
-
+    StringBuilder builder = new StringBuilder();
+    for (GqlQueryInjectionPoint injectionPoint : queryInjectionPoints) {
+      builder.append("[query]");
+      builder.append(injectionPoint.getName()).append(":");
+      builder.append(injectionPoint.getValue()).append(" (");
+      builder.append("Line:").append(injectionPoint.getLine()).append(";");
+      builder.append("Column:").append(injectionPoint.getColumn()).append(")\n");
+    }
     for (GqlVariableInjectionPoint injectionPoint : varInjectionPoints) {
       builder.append("[var]");
-      builder.append(injectionPoint.getName());
-      builder.append(":");
-      builder.append(injectionPoint.getValue());
-      builder.append("\n");
+      builder.append(injectionPoint.getName()).append(":");
+      builder.append(injectionPoint.getValue()).append("\n");
     }
-
     return builder.toString();
   }
 
-  private void clearTextField(ITextEditor textEditor) {
-    clearTextField(textEditor, false);
+  @Override
+  public byte[] getMessage() {
+    if (!isModified()) {
+      return burpRequest.getMessage();
+    }
+
+    List<GqlRequest> modifiedRequests = new ArrayList<>();
+    for (int i = 0; i < gqlRequests.size(); i++) {
+      ITextEditor qEd = txtQueries.get(i);
+      ITextEditor vEd = txtVariables.get(i);
+      boolean changed = qEd.isTextModified() || vEd.isTextModified();
+      if (changed) {
+        GqlRequest mod = new GqlRequest();
+        if (qEd.isTextModified()) {
+          mod.setQuery(helpers.bytesToString(qEd.getText()));
+        }
+        if (vEd.isTextModified()) {
+          mod.setVariables(helpers.bytesToString(vEd.getText()));
+        }
+        modifiedRequests.add(mod);
+      } else {
+        modifiedRequests.add(null); // keep position, no changes
+      }
+    }
+
+    String newBody;
+    GqlEditor editor = new GqlEditor();
+    if (gqlRequests.size() == 1) {
+      newBody = editor.modify(gqlRequests.get(0), modifiedRequests.get(0));
+    } else {
+      newBody = editor.modifyBatch(originalBody, modifiedRequests);
+    }
+
+    byte[] modifiedMessageBody = helpers.stringToBytes(newBody);
+    return ArrayUtils.concat(burpRequest.getHeader(), modifiedMessageBody);
+  }
+
+  @Override
+  public boolean isModified() {
+    for (int i = 0; i < txtQueries.size(); i++) {
+      if (txtQueries.get(i).isTextModified() || txtVariables.get(i).isTextModified()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private void clearAllEditors() {
+    for (ITextEditor ed : txtQueries) {
+      clearTextField(ed, false);
+    }
+    for (ITextEditor ed : txtVariables) {
+      clearTextField(ed, false);
+    }
+    for (ITextEditor ed : txtInjectionPoints) {
+      clearTextField(ed, false);
+    }
+    txtQueries.clear();
+    txtVariables.clear();
+    txtInjectionPoints.clear();
   }
 
   private void clearTextField(ITextEditor textEditor, boolean editable) {
@@ -146,34 +229,12 @@ public class MessageEditorTab implements IMessageEditorTab {
     textEditor.setEditable(editable);
   }
 
-  @Override
-  public byte[] getMessage() {
-    if (isModified()) {
-      GqlRequest modified = new GqlRequest();
-
-      if(txtQuery.isTextModified() ){
-        modified.setQuery(helpers.bytesToString(txtQuery.getText()));
-      }
-
-      if(txtVariables.isTextModified() ){
-        modified.setVariables(helpers.bytesToString(txtVariables.getText()));
-      }
-
-      GqlEditor editor = new GqlEditor();
-      String modifiedJsonRequest = editor.modify(gqlRequest, modified);
-      byte[] modifiedMessageBody = helpers.stringToBytes(modifiedJsonRequest);
-      return ArrayUtils.concat(burpRequest.getHeader(), modifiedMessageBody);
-    }
-    return burpRequest.getMessage();
+  private void clearTextField(ITextEditor textEditor) {
+    clearTextField(textEditor, false);
   }
 
   @Override
-  public boolean isModified() {
-    return (txtQuery.isTextModified() || txtVariables.isTextModified());
-  }
-
-  public byte[] getSelectedData()
-  {
+  public byte[] getSelectedData() {
     return null;
   }
 }

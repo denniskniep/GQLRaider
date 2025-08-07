@@ -3,6 +3,8 @@ package extension.gql;
 import burp.BurpExtender;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import extension.utils.Logger;
 
@@ -11,7 +13,21 @@ public class GqlEditor {
   private static Logger logger = BurpExtender.getLogger();
 
   public String modify(GqlRequest originalRequest, GqlRequest modifiedRequest){
-    JsonObject requestJson = new JsonParser().parse(originalRequest.getRequestBody()).getAsJsonObject();
+    JsonParser parser = new JsonParser();
+    com.google.gson.JsonElement root = parser.parse(originalRequest.getRequestBody());
+    JsonObject requestJson;
+
+    if (root.isJsonObject()) {
+      requestJson = root.getAsJsonObject();
+    } else if (root.isJsonArray() && root.getAsJsonArray().size() > 0 && root.getAsJsonArray().get(0).isJsonObject()) {
+      // If the request came in as a batched array, work with the first (and usually only) element
+      requestJson = root.getAsJsonArray().get(0).getAsJsonObject();
+    } else {
+      // Unexpected structure – do not attempt to modify
+      logger.log("Unexpected JSON structure while modifying GraphQL request. Returning original body.");
+      return originalRequest.getRequestBody();
+    }
+
     modifyProperty(requestJson, GqlRequest.QUERY, modifiedRequest.getQuery());
     modifyProperty(requestJson, GqlRequest.OPERATION_NAME, modifiedRequest.getOperationName());
     modifyVariables(requestJson, modifiedRequest.getVariables());
@@ -73,5 +89,48 @@ public class GqlEditor {
         logger.log("Error while modifying " + GqlRequest.VARIABLES+":" + e.getMessage());
       }
     }
+  }
+
+  /**
+   * Modify a batched GraphQL request body (array of objects). Each element in {@code modifiedRequests}
+   * corresponds to the element at the same index in the original array. If the original body was
+   * a single object, it will be treated as an array of length 1 for the purpose of modification
+   * and will be serialised back as a single object if that was the original format.
+   */
+  public String modifyBatch(String originalBatchBody, java.util.List<GqlRequest> modifiedRequests) {
+    JsonParser parser = new JsonParser();
+    JsonElement root = parser.parse(originalBatchBody);
+    boolean wasSingleObject = false;
+    JsonArray rootArray;
+
+    if (root.isJsonArray()) {
+      rootArray = root.getAsJsonArray();
+    } else if (root.isJsonObject()) {
+      // Wrap single object into array for uniform processing
+      rootArray = new JsonArray();
+      rootArray.add(root.getAsJsonObject());
+      wasSingleObject = true;
+    } else {
+      logger.log("Unexpected JSON structure while modifying batch GraphQL request. Returning original body.");
+      return originalBatchBody;
+    }
+
+    int size = java.lang.Math.min(rootArray.size(), modifiedRequests.size());
+    for (int i = 0; i < size; i++) {
+      JsonObject element = rootArray.get(i).getAsJsonObject();
+      GqlRequest modified = modifiedRequests.get(i);
+      if (modified == null) {
+        continue;
+      }
+      modifyProperty(element, GqlRequest.QUERY, modified.getQuery());
+      modifyProperty(element, GqlRequest.OPERATION_NAME, modified.getOperationName());
+      modifyVariables(element, modified.getVariables());
+    }
+
+    // Serialise back in the same structure the client sent
+    if (wasSingleObject) {
+      return rootArray.get(0).toString();
+    }
+    return rootArray.toString();
   }
 }

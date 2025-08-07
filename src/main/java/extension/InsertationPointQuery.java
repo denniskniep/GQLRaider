@@ -17,13 +17,17 @@ public class InsertationPointQuery implements IScannerInsertionPoint {
   private BurpRequest burpRequest;
   private GqlRequest gqlRequest;
   private GqlQueryInjectionPoint insertationPoint;
+  private int batchIndex;
+  private int batchSize;
 
   public InsertationPointQuery(IExtensionHelpers helpers, BurpRequest burpRequest, GqlRequest gqlRequest,
-      GqlQueryInjectionPoint insertationPoint) {
+      GqlQueryInjectionPoint insertationPoint, int batchIndex, int batchSize) {
     this.helpers = helpers;
     this.burpRequest = burpRequest;
     this.gqlRequest = gqlRequest;
     this.insertationPoint = insertationPoint;
+    this.batchIndex = batchIndex;
+    this.batchSize = batchSize;
   }
 
   @Override
@@ -40,9 +44,36 @@ public class InsertationPointQuery implements IScannerInsertionPoint {
   public byte[] buildRequest(byte[] payload) {
     String payloadAsString = helpers.bytesToString(payload);
     GqlEditor editor = new GqlEditor();
-    String modifiedRequest = editor.replaceInQuery(gqlRequest, insertationPoint, payloadAsString);
-    logger.log("ParamQuery:" + insertationPoint.getName() + ";  Payload:" + payloadAsString + "");
-    byte[] modifiedBody = helpers.stringToBytes(modifiedRequest);
+    String newBody;
+
+    if (batchSize <= 1) {
+      // Single request – use simple path
+      newBody = editor.replaceInQuery(gqlRequest, insertationPoint, payloadAsString);
+    } else {
+      // Batched request – update only the element at batchIndex
+      java.util.List<GqlRequest> mods = new java.util.ArrayList<>();
+      for (int i = 0; i < batchSize; i++) {
+        mods.add(null);
+      }
+
+      // Compute new query string using same logic as GqlEditor.replaceInQuery
+      String query = gqlRequest.getQuery();
+      String queryBefore = query.substring(0, insertationPoint.getOffset());
+      String queryAfter = query.substring(insertationPoint.getOffset() + insertationPoint.getValue().length());
+      String escapedPayload = new com.google.gson.Gson().toJson(payloadAsString);
+      if (escapedPayload.startsWith("\"")) escapedPayload = escapedPayload.substring(1);
+      if (escapedPayload.endsWith("\"")) escapedPayload = escapedPayload.substring(0, escapedPayload.length() - 1);
+      String newQuery = queryBefore + escapedPayload + queryAfter;
+
+      GqlRequest mod = new GqlRequest();
+      mod.setQuery(newQuery);
+      mods.set(batchIndex, mod);
+
+      newBody = editor.modifyBatch(burpRequest.getBodyAsString(), mods);
+    }
+
+    logger.log("ParamQuery:" + insertationPoint.getName() + ";  Payload:" + payloadAsString);
+    byte[] modifiedBody = helpers.stringToBytes(newBody);
     return ArrayUtils.concat(burpRequest.getHeader(), modifiedBody);
   }
 

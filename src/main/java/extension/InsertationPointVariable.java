@@ -18,13 +18,17 @@ public class InsertationPointVariable implements IScannerInsertionPoint {
   private BurpRequest burpRequest;
   private GqlRequest gqlRequest;
   private GqlVariableInjectionPoint insertationPoint;
+  private int batchIndex;
+  private int batchSize;
 
   public InsertationPointVariable(IExtensionHelpers helpers, BurpRequest burpRequest, GqlRequest gqlRequest,
-      GqlVariableInjectionPoint insertationPoint) {
+      GqlVariableInjectionPoint insertationPoint, int batchIndex, int batchSize) {
     this.helpers = helpers;
     this.burpRequest = burpRequest;
     this.gqlRequest = gqlRequest;
     this.insertationPoint = insertationPoint;
+    this.batchIndex = batchIndex;
+    this.batchSize = batchSize;
   }
 
   @Override
@@ -41,9 +45,24 @@ public class InsertationPointVariable implements IScannerInsertionPoint {
   public byte[] buildRequest(byte[] payload) {
     String payloadAsString = helpers.bytesToString(payload);
     GqlEditor editor = new GqlEditor();
-    String modifiedRequest = editor.replaceInVariables(gqlRequest, insertationPoint, payloadAsString);
-    logger.log("ParamVar:" + insertationPoint.getName() + ";  Payload:"+payloadAsString+"" );
-    byte[] modifiedBody = helpers.stringToBytes(modifiedRequest);
+    String newBody;
+
+    if (batchSize <= 1) {
+      newBody = editor.replaceInVariables(gqlRequest, insertationPoint, payloadAsString);
+    } else {
+      java.util.List<GqlRequest> mods = new java.util.ArrayList<>();
+      for (int i = 0; i < batchSize; i++) {
+        mods.add(null);
+      }
+      GqlRequest mod = new GqlRequest();
+      // Build a minimal JSON containing new variable
+      mod.setVariables("{\"" + insertationPoint.getName() + "\":\"" + payloadAsString.replace("\"", "\\\"") + "\"}");
+      mods.set(batchIndex, mod);
+      newBody = editor.modifyBatch(burpRequest.getBodyAsString(), mods);
+    }
+
+    logger.log("ParamVar:" + insertationPoint.getName() + ";  Payload:" + payloadAsString);
+    byte[] modifiedBody = helpers.stringToBytes(newBody);
     return ArrayUtils.concat(burpRequest.getHeader(), modifiedBody);
   }
 
